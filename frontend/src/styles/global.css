@@ -262,3 +262,15 @@ h2 {
 .fail-tag { background: #fed7d7; color: #9b2c2c; padding: 2px 8px; border-radius: 999px; font-size: 11px; }
 .warn-tag { background: #feebc8; color: #9a4b00; padding: 2px 8px; border-radius: 999px; font-size: 11px; }
 .head-meta { color: var(--muted); font-size: 12px; }
+/* 慢资源观察复核 */
+.review-entry { display: flex; justify-content: space-between; align-items: center; gap: 16px; background: #fff; border: 1px solid var(--border); border-left: 3px solid #ab6e29; border-radius: 10px; padding: 14px 16px; margin: 0 0 14px; }
+.review-entry .page-desc { margin: 2px 0 0; }
+.review-pages { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+.review-panel { background: #fff; border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+.review-panel h3 { margin: 0 0 4px; font-size: 16px; }
+.review-source { margin: 0 0 10px; font-size: 12px; color: var(--muted); }
+.review-dl { display: grid; grid-template-columns: 120px 1fr; gap: 6px 10px; padding: 0; background: transparent; border: 0; }
+.review-note { font-size: 13px; color: var(--muted); margin: 10px 0 0; line-height: 1.6; }
+.review-opinion { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 12px; font-size: 13px; line-height: 1.7; }
+.review-opinion p { margin: 4px 0; }
+.review-history { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.9; }

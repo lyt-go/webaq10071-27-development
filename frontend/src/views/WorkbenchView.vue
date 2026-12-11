@@ -21,6 +21,30 @@
       </div>
     </header>
 
+    <div v-if="meta.key === 'slow'" class="review-entry" data-testid="slow-review-entry">
+      <div>
+        <strong>观察容量不足时的复核入口</strong>
+        <p class="page-desc">
+          当浏览器时序窗口被占满（可核范围不足实际请求数）时，可进入复核核对真实请求数与可核取证范围。
+        </p>
+      </div>
+      <RouterLink class="btn primary" data-testid="open-slow-reviews" to="/slow-reviews">
+        进入观察复核
+      </RouterLink>
+    </div>
+
+    <div v-if="meta.key === 'threshold'" class="review-entry" data-testid="threshold-review-entry">
+      <div>
+        <strong>阈值监控 · 当前候选复核</strong>
+        <p class="page-desc">
+          发布人对当前候选申请一次检查；未发布前不预选整组，复核时再决定整组发放、按可核范围交付或延后。
+        </p>
+      </div>
+      <button class="btn primary" data-testid="request-review" type="button" :disabled="!rows.length" @click="requestReview">
+        对当前候选发起复核
+      </button>
+    </div>
+
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
         <span class="stat-label">{{ item.label }}</span>
@@ -74,6 +98,23 @@
             >
               {{ action }}
             </button>
+            <RouterLink
+              v-if="meta.key === 'slow'"
+              class="link"
+              :data-testid="`review-row-${row.id}`"
+              :to="rowReviewLink(row)"
+            >
+              观察复核
+            </RouterLink>
+            <button
+              v-if="meta.key === 'threshold'"
+              class="link"
+              type="button"
+              :data-testid="`request-review-${row.id}`"
+              @click="requestReviewFor(Number(row.id))"
+            >
+              发起复核
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -109,9 +150,11 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
 import {
   createEntry,
+  createReviewFromCandidate,
   downloadEntries,
   listEntries,
   moduleMeta,
@@ -124,6 +167,8 @@ import type { EntryRow } from '@/data/types'
 import { domainFor } from '@/domain'
 
 const props = defineProps<{ moduleKey: string }>()
+const route = useRoute()
+const router = useRouter()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
@@ -261,6 +306,36 @@ async function batchConfirm() {
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '批量确认失败'
   }
+}
+
+const currentCandidateId = computed(() => {
+  const raw = route.query.candidate
+  const id = Number(Array.isArray(raw) ? raw[0] : raw)
+  if (Number.isInteger(id) && rows.value.some((row) => Number(row.id) === id)) return id
+  return rows.value.length ? Number(rows.value[0].id) : null
+})
+
+function requestReview() {
+  const candidateId = currentCandidateId.value
+  if (candidateId === null) {
+    errorMessage.value = '当前没有可复核的候选'
+    return
+  }
+  requestReviewFor(candidateId)
+}
+
+function requestReviewFor(candidateId: number) {
+  errorMessage.value = ''
+  const result = createReviewFromCandidate(candidateId)
+  if (!result.ok || !result.review) {
+    errorMessage.value = result.message
+    return
+  }
+  void router.push(`/slow-reviews/${result.review.id}`)
+}
+
+function rowReviewLink(_row: EntryRow): string {
+  return '/slow-reviews'
 }
 
 async function resetCurrentModule() {

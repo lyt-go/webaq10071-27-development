@@ -1,7 +1,31 @@
 import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
+import {
+  nextReviewId,
+  nextRunId,
+  resetReviews,
+  reviewState,
+  saveReviewState,
+} from '@/data/review-store'
+import type {
+  MissingEvidenceReport,
+  ObservationRun,
+  PublishDecision,
+  ReviewState,
+  SlowReview,
+} from '@/data/review-types'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import {
+  buildOpinion,
+  crossCheck,
+  evidenceScope,
+  runStatusFor,
+  validateSupplement,
+  type CrossCheck,
+  type EvidenceScope,
+  type SupplementInput,
+} from '@/domain/slow-review'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -451,4 +475,254 @@ export function loadOverview(): OverviewResult {
     { label: '异常量', value: modules.reduce((sum, item) => sum + item.abnormal, 0) },
   ]
   return { cards, modules }
+}
+// ========== 慢资源观察复核 ==========
+
+export interface ReviewListItem {
+  review: SlowReview
+  run: ObservationRun | undefined
+  report: MissingEvidenceReport | undefined
+  scope: EvidenceScope | null
+}
+
+export function listReviews(): ReviewListItem[] {
+  const state = reviewState()
+  return [...state.reviews]
+    .sort((a, b) => b.id - a.id)
+    .map((review) => {
+      const run = state.runs.find((item) => item.id === review.runId)
+      return {
+        review,
+        run,
+        report: state.reports.find((item) => item.id === review.reportId),
+        scope: run ? evidenceScope(run) : null,
+      }
+    })
+}
+
+export interface ReviewDetail extends ReviewListItem {
+  crossCheck: CrossCheck | null
+  history: SlowReview[]
+}
+
+export function loadReview(reviewId: number): ReviewDetail | null {
+  const state = reviewState()
+  const review = state.reviews.find((item) => item.id === reviewId)
+  if (!review) return null
+  const run = state.runs.find((item) => item.id === review.runId)
+  const report = state.reports.find((item) => item.id === review.reportId)
+  return {
+    review,
+    run,
+    report,
+    scope: run ? evidenceScope(run) : null,
+    crossCheck: run ? crossCheck(run, report) : null,
+    history: state.reviews
+      .filter((item) => item.id === reviewId || item.id === review.parentReviewId)
+      .sort((a, b) => a.id - b.id),
+  }
+}
+
+export function loadReviewState(): ReviewState {
+  return reviewState()
+}
+
+export interface PublishReviewResult extends ActionResult {
+  review?: SlowReview
+}
+
+/** 发布复核：按可核范围交付、整组发放或延后；不完整观察不能整组发放。 */
+export function publishReview(
+  reviewId: number,
+  decision: PublishDecision,
+): PublishReviewResult {
+  const state = reviewState()
+  const index = state.reviews.findIndex((item) => item.id === reviewId)
+  if (index < 0) {
+    return { ok: false, message: `没有找到编号为 ${reviewId} 的复核` }
+  }
+  const review = state.reviews[index]
+  if (review.publishedAt) {
+    return { ok: false, message: '该复核已发布，不能重复发布；新增观察请另做一次复核。' }
+  }
+  const run = state.runs.find((item) => item.id === review.runId)
+  if (!run) {
+    return { ok: false, message: '复核对应的观察运行不存在，无法发布。' }
+  }
+  const issuedAt = new Date().toISOString()
+  const built = buildOpinion(review, run, decision, issuedAt)
+  if (!built.ok || !built.opinion) {
+    return { ok: false, message: built.message }
+  }
+  const updated: SlowReview = {
+    ...review,
+    decision,
+    opinion: built.opinion,
+    publishedAt: issuedAt,
+  }
+  const next = [...state.reviews]
+  next[index] = updated
+  saveReviewState({ ...state, reviews: next })
+  return { ok: true, message: built.message, review: updated }
+}
+
+export interface SupplementResult extends ActionResult {
+  review?: SlowReview
+  run?: ObservationRun
+}
+
+/**
+ * 补测：值班人另做一次实际观察，补测内容记到新一次复核里；
+ * 浏览器原访问保持不变，不发起新的资源请求。
+ */
+export function supplementReview(reviewId: number, input: SupplementInput): SupplementResult {
+  const state = reviewState()
+  const index = state.reviews.findIndex((item) => item.id === reviewId)
+  if (index < 0) {
+    return { ok: false, message: `没有找到编号为 ${reviewId} 的复核` }
+  }
+  const source = state.reviews[index]
+  const baseRun = state.runs.find((item) => item.id === source.runId)
+  if (!baseRun) {
+    return { ok: false, message: '原观察运行不存在，无法补测。' }
+  }
+  const errors = validateSupplement(baseRun, input)
+  if (errors.length) {
+    return { ok: false, message: `补测校验未通过：${errors.join('、')}` }
+  }
+  const actual = Number(input.actualRequests)
+  const captured = Number(input.capturedEntries)
+  const now = new Date().toISOString()
+  const newRun: ObservationRun = {
+    ...baseRun,
+    id: nextRunId(),
+    capturedAt: now,
+    // 浏览器原访问保持不变；观察只是重新看了一遍，不是新请求。
+    browserAccess: baseRun.browserAccess,
+    actualRequests: actual,
+    capturedEntries: captured,
+    missedEntries: Math.max(0, actual - captured),
+    source: `补测 · 基于运行 #${baseRun.id}`,
+    status: runStatusFor(actual, captured, baseRun.bufferLimit),
+    note: input.supplement.trim(),
+    parentRunId: baseRun.id,
+    supplement: input.supplement.trim(),
+  }
+  const scope = evidenceScope(newRun)
+  const newReviewId = nextReviewId()
+  const newReview: SlowReview = {
+    id: newReviewId,
+    candidateId: source.candidateId,
+    candidateLabel: source.candidateLabel,
+    runId: newRun.id,
+    // 引用原复核的缺证报告：原先只能核实 N 条的原因仍可从原报告查清。
+    reportId: source.reportId,
+    // 旧报告条目数沿用原报告口径，与实际请求数分列。
+    oldReportCount: source.oldReportCount,
+    actualRequests: scope.actualRequests,
+    verifiableCount: scope.verifiableCount,
+    verifiableRange: scope.verifiableRange,
+    missingCount: scope.missedEntries,
+    decision: '待复核',
+    opinion: {
+      issued: false,
+      claimable: false,
+      scope: '',
+      outcome: '待复核',
+      text: '尚未发布复核意见',
+      issuedAt: null,
+      fullPass: false,
+    },
+    reason: `补测补看的内容记录在复核 #${newReviewId}；原复核 #${source.id} 仍保留，只能核实 ${source.verifiableCount} 条的原因可从原报告查清。`,
+    parentReviewId: source.id,
+    supplementRunId: newRun.id,
+    supplementNote: input.supplement.trim(),
+    createdAt: now,
+    publishedAt: null,
+  }
+  saveReviewState({
+    ...state,
+    runs: [...state.runs, newRun],
+    reviews: [...state.reviews, newReview],
+  })
+  return {
+    ok: true,
+    message: `已补测：生成新运行 #${newRun.id} 与新复核 #${newReviewId}，原复核 #${source.id} 保持不变。`,
+    review: newReview,
+    run: newRun,
+  }
+}
+
+export interface ReviewCandidate {
+  id: number
+  label: string
+  moduleKey: string
+  rowId: number
+}
+
+/** 发布人在阈值监控里对当前候选发起一次复核；不预选整组，只在复核时决定交付方式。 */
+export function reviewCandidates(): ReviewCandidate[] {
+  return listRows('threshold').map((row) => ({
+    id: Number(row.id),
+    label: `${row['指标名称'] ?? '未知指标'} · ${row['登记编号'] ?? `#${row.id}`}`,
+    moduleKey: 'threshold',
+    rowId: Number(row.id),
+  }))
+}
+
+export interface CreateReviewResult extends ActionResult {
+  review?: SlowReview
+}
+
+export function createReviewFromCandidate(candidateId: number): CreateReviewResult {
+  const candidate = reviewCandidates().find((item) => item.id === candidateId)
+  if (!candidate) {
+    return { ok: false, message: `没有找到编号为 ${candidateId} 的阈值候选` }
+  }
+  const state = reviewState()
+  const run = [...state.runs].sort((a, b) => b.id - a.id)[0]
+  if (!run) {
+    return { ok: false, message: '还没有任何观察运行，无法发起复核。' }
+  }
+  const report = state.reports.find((item) => item.runId === run.id)
+  const scope = evidenceScope(run)
+  const now = new Date().toISOString()
+  const review: SlowReview = {
+    id: nextReviewId(),
+    candidateId: candidate.id,
+    candidateLabel: candidate.label,
+    runId: run.id,
+    reportId: report?.id ?? null,
+    oldReportCount: report?.reportCount ?? scope.verifiableCount,
+    actualRequests: scope.actualRequests,
+    verifiableCount: scope.verifiableCount,
+    verifiableRange: scope.verifiableRange,
+    missingCount: scope.missedEntries,
+    decision: '待复核',
+    opinion: {
+      issued: false,
+      claimable: false,
+      scope: '',
+      outcome: '待复核',
+      text: '尚未发布复核意见',
+      issuedAt: null,
+      fullPass: false,
+    },
+    reason: report?.reason ?? run.note,
+    parentReviewId: null,
+    supplementRunId: null,
+    supplementNote: '',
+    createdAt: now,
+    publishedAt: null,
+  }
+  saveReviewState({ ...state, reviews: [...state.reviews, review] })
+  return {
+    ok: true,
+    message: `已对候选「${candidate.label}」发起复核 #${review.id}，可核范围 ${scope.verifiableRange}。`,
+    review,
+  }
+}
+
+export function resetReviewsModule(): ReviewState {
+  return resetReviews()
 }
